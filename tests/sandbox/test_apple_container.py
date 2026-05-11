@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -779,6 +780,154 @@ async def test_exec_internal_raises_timeout_and_attempts_cleanup(monkeypatch) ->
     assert cleanup_calls[1][:3] == ("container", "exec", "agents-test-1")
     pkill_argv = cleanup_calls[1]
     assert "pkill -f -- 'sleep 100'" in pkill_argv[-1]
+
+
+@pytest.mark.asyncio
+async def test_read_returns_stdout_as_bytesio(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    # Stub validation so the helper-script preflight does not run.
+    async def fake_validate(path, *, for_write=False):
+        return Path(path)
+
+    monkeypatch.setattr(session, "_validate_path_access", fake_validate)
+    _patch_subprocess_exec(monkeypatch, (b"file contents\n", b"", 0))
+
+    stream = await session.read(Path("/workspace/data.txt"))
+
+    assert isinstance(stream, io.BytesIO)
+    assert stream.read() == b"file contents\n"
+
+
+@pytest.mark.asyncio
+async def test_read_raises_workspace_read_not_found_on_nonzero_exit(monkeypatch) -> None:
+    from agents.sandbox.errors import WorkspaceReadNotFoundError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    async def fake_validate(path, *, for_write=False):
+        return Path(path)
+
+    monkeypatch.setattr(session, "_validate_path_access", fake_validate)
+    _patch_subprocess_exec(monkeypatch, (b"", b"cat: no such file\n", 1))
+
+    with pytest.raises(WorkspaceReadNotFoundError):
+        await session.read(Path("/workspace/missing.txt"))
+
+
+@pytest.mark.asyncio
+async def test_write_pipes_payload_via_stdin(monkeypatch) -> None:
+    import io
+
+    apple_container = _apple_container_any()
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    async def fake_validate(path, *, for_write=False):
+        return Path(path)
+
+    monkeypatch.setattr(session, "_validate_path_access", fake_validate)
+
+    captured_inputs: list[bytes | None] = []
+    captured_calls: list[dict[str, Any]] = []
+
+    class _RecordingProcess(_FakeProcess):
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            captured_inputs.append(input)
+            return await super().communicate(input)
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        captured_calls.append({"args": tuple(args), "kwargs": kwargs})
+        return _RecordingProcess(stdout=b"", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+
+    payload = io.BytesIO(b"\x00\x01\x02 non-utf8 \xff\xfe")
+    await session.write(Path("/workspace/sub/dir/file.bin"), payload)
+
+    assert captured_inputs == [b"\x00\x01\x02 non-utf8 \xff\xfe"]
+    argv = captured_calls[0]["args"]
+    assert argv[:3] == ("container", "exec", "--interactive")
+    assert "agents-test-1" in argv
+    # Verify the sh wrapper creates the parent dir and pipes stdin to the target.
+    assert any('mkdir -p "$(dirname "$1")" && cat > "$1"' in part for part in argv)
+    assert argv[-1] == "/workspace/sub/dir/file.bin"
+
+
+@pytest.mark.asyncio
+async def test_write_propagates_user_via_user_flag(monkeypatch) -> None:
+    import io
+
+    apple_container = _apple_container_any()
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+    from agents.sandbox.types import User
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    async def fake_validate(path, *, for_write=False):
+        return Path(path)
+
+    monkeypatch.setattr(session, "_validate_path_access", fake_validate)
+
+    captured_calls: list[dict[str, Any]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        captured_calls.append({"args": tuple(args), "kwargs": kwargs})
+        return _FakeProcess(stdout=b"", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+
+    await session.write(
+        Path("/workspace/out.txt"),
+        io.BytesIO(b"hi"),
+        user=User(name="appuser"),
+    )
+
+    argv = captured_calls[0]["args"]
+    user_idx = argv.index("--user")
+    assert argv[user_idx + 1] == "appuser"
+
+
+@pytest.mark.asyncio
+async def test_write_raises_workspace_archive_write_error_on_failure(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.errors import WorkspaceArchiveWriteError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    async def fake_validate(path, *, for_write=False):
+        return Path(path)
+
+    monkeypatch.setattr(session, "_validate_path_access", fake_validate)
+    _patch_subprocess_exec(monkeypatch, (b"", b"disk full\n", 1))
+
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.write(Path("/workspace/out.txt"), io.BytesIO(b"x"))
+
+
+@pytest.mark.asyncio
+async def test_runtime_helpers_includes_resolve_workspace_path() -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+    from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    helpers = session._runtime_helpers()
+
+    assert RESOLVE_WORKSPACE_PATH_HELPER in helpers
+    assert session._current_runtime_helper_cache_key() == "agents-test-1"
 
 
 @pytest.mark.asyncio

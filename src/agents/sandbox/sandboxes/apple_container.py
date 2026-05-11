@@ -31,13 +31,21 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
-from ..errors import ExecTimeoutError, ExecTransportError
+from ..errors import (
+    ExecTimeoutError,
+    ExecTransportError,
+    WorkspaceArchiveWriteError,
+    WorkspaceReadNotFoundError,
+)
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
+from ..session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
+from ..session.workspace_payloads import coerce_write_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, User
+from ..workspace_paths import sandbox_path_str
 
 
 def _apple_container_install_hint() -> str:
@@ -108,6 +116,16 @@ async def _run_container_cli(
         stderr=stderr or b"",
         exit_code=proc.returncode if proc.returncode is not None else 0,
     )
+
+
+def _coerce_exec_user(user: str | User | None) -> str | None:
+    """Coerce ``user`` to the string form ``container exec --user`` expects."""
+
+    if user is None:
+        return None
+    if isinstance(user, User):
+        return user.name
+    return user
 
 
 # A trivial blocking command that keeps the container alive so we can
@@ -303,6 +321,17 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         super()._mark_workspace_root_ready_from_probe()
         self._workspace_root_ready = True
 
+    def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
+        return (RESOLVE_WORKSPACE_PATH_HELPER,)
+
+    def _current_runtime_helper_cache_key(self) -> object | None:
+        return self.state.container_id
+
+    async def _validate_path_access(
+        self, path: Path | str, *, for_write: bool = False
+    ) -> Path:
+        return await self._validate_remote_path_access(path, for_write=for_write)
+
     async def _exec_internal(
         self,
         *command: str | Path,
@@ -373,7 +402,19 @@ class AppleContainerSandboxSession(BaseSandboxSession):
             pass
 
     async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        workspace_path = await self._validate_path_access(path)
+        workspace_path_arg = sandbox_path_str(workspace_path)
+        result = await self.exec("cat", "--", workspace_path_arg, shell=False, user=user)
+        if not result.ok():
+            raise WorkspaceReadNotFoundError(
+                path=path,
+                context={
+                    "command": ["cat", "--", workspace_path_arg],
+                    "stdout": result.stdout.decode("utf-8", errors="replace"),
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                },
+            )
+        return io.BytesIO(result.stdout)
 
     async def write(
         self,
@@ -382,7 +423,50 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         *,
         user: str | User | None = None,
     ) -> None:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        # `coerce_write_payload` normalizes text streams to bytes and surfaces a
+        # consistent stream API regardless of what the caller handed us.
+        payload = coerce_write_payload(path=path, data=data)
+        path = await self._validate_path_access(path, for_write=True)
+
+        # Drain the payload into a bytes blob. The Apple `container` CLI does
+        # not expose a streaming API the way docker-py does; piping through
+        # `container exec -i` requires the whole body up front.
+        chunks: list[bytes] = []
+        while True:
+            chunk = payload.stream.read(io.DEFAULT_BUFFER_SIZE)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        body = b"".join(chunks)
+
+        argv: list[str] = ["exec", "--interactive"]
+        coerced_user = _coerce_exec_user(user)
+        if coerced_user is not None:
+            argv.extend(["--user", coerced_user])
+        argv.extend(
+            [
+                self.state.container_id,
+                "sh",
+                "-c",
+                # `mkdir -p "$(dirname "$1")"` keeps the destination parent
+                # consistent with the SDK's documented behavior; `cat > "$1"`
+                # writes the body atomically from the CLI's perspective.
+                'mkdir -p "$(dirname "$1")" && cat > "$1"',
+                "sh",
+                sandbox_path_str(path),
+            ]
+        )
+
+        result = await _run_container_cli(self.state.cli, *argv, input=body)
+        if not result.ok():
+            raise WorkspaceArchiveWriteError(
+                path=path,
+                context={
+                    "command": argv,
+                    "stdout": result.stdout.decode("utf-8", errors="replace"),
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                },
+            )
 
     async def persist_workspace(self) -> io.IOBase:
         raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
