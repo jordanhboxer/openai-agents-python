@@ -32,9 +32,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+from ..entries import Mount
+from ..entries.mounts import (
+    FuseMountPattern,
+    InContainerMountStrategy,
+    MountpointMountPattern,
+    RcloneMountPattern,
+    S3FilesMountPattern,
+)
 from ..errors import (
     ExecTimeoutError,
     ExecTransportError,
+    MountConfigError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
@@ -149,17 +158,78 @@ def _container_name_for_session(session_id: uuid.UUID) -> str:
     return f"{_CONTAINER_NAME_PREFIX}-{session_id.hex}"
 
 
+def _manifest_requires_fuse(manifest: Manifest | None) -> bool:
+    """Return True when the manifest contains a mount pattern that needs ``/dev/fuse``.
+
+    Apple's ``container`` CLI does not expose ``--device``, so we cannot grant
+    the container access to ``/dev/fuse``. Detecting this early lets us reject
+    with a clear error instead of failing inside the in-container mount call.
+    """
+
+    if manifest is None:
+        return False
+    for _path, artifact in manifest.iter_entries():
+        if not isinstance(artifact, Mount):
+            continue
+        strategy = artifact.mount_strategy
+        if not isinstance(strategy, InContainerMountStrategy):
+            continue
+        if isinstance(strategy.pattern, FuseMountPattern | MountpointMountPattern):
+            return True
+        if isinstance(strategy.pattern, RcloneMountPattern) and strategy.pattern.mode == "fuse":
+            return True
+    return False
+
+
+def _manifest_requires_sys_admin(manifest: Manifest | None) -> bool:
+    """Return True when the manifest needs ``CAP_SYS_ADMIN`` for non-FUSE mounts.
+
+    Mirrors Docker's `_manifest_requires_sys_admin`: NFS and EFS-style mounts
+    invoke kernel mount syscalls that require the capability even though they
+    don't need ``/dev/fuse``.
+    """
+
+    if manifest is None:
+        return False
+    for _path, artifact in manifest.iter_entries():
+        if not isinstance(artifact, Mount):
+            continue
+        strategy = artifact.mount_strategy
+        if isinstance(strategy, InContainerMountStrategy):
+            if isinstance(strategy.pattern, RcloneMountPattern) and strategy.pattern.mode == "nfs":
+                return True
+            if isinstance(strategy.pattern, S3FilesMountPattern):
+                return True
+    return False
+
+
 def _build_create_argv(
     *,
     container_id: str,
     options: "AppleContainerSandboxClientOptions",
+    manifest: Manifest | None = None,
 ) -> tuple[str, ...]:
     """Assemble the ``container create`` argv for an :class:`AppleContainerSandboxClientOptions`.
 
     Resource and platform flags are appended only when set so the CLI uses its
     own defaults otherwise. The image and init-process arguments are positional
     and must come last per ``container create`` syntax.
+
+    Raises :class:`MountConfigError` when the manifest contains a mount pattern
+    that this backend cannot honor (currently anything that requires
+    ``/dev/fuse``, since Apple's CLI has no ``--device`` flag).
     """
+
+    if _manifest_requires_fuse(manifest):
+        raise MountConfigError(
+            message=(
+                "AppleContainerSandbox cannot expose /dev/fuse to the container "
+                "(Apple's `container` CLI has no --device flag). FUSE-style mount "
+                "patterns are not supported on this backend; use a non-FUSE "
+                "Rclone mode, an NFS pattern, or run the sandbox on Docker."
+            ),
+            context={"backend": "apple_container"},
+        )
 
     argv: list[str] = ["create", "--name", container_id, "--init"]
     if options.cpus is not None:
@@ -176,6 +246,11 @@ def _build_create_argv(
     # deterministic endpoint without re-parsing CLI output.
     for port in options.exposed_ports:
         argv.extend(["--publish", f"127.0.0.1:{port}:{port}/tcp"])
+    # NFS / EFS-style in-container mounts need CAP_SYS_ADMIN for their mount
+    # syscalls; Apple's CLI doesn't take an apparmor flag (no equivalent of
+    # `security_opt=["apparmor:unconfined"]`), so a single --cap-add is enough.
+    if _manifest_requires_sys_admin(manifest):
+        argv.extend(["--cap-add", "SYS_ADMIN"])
     argv.append(options.image)
     argv.extend(_IDLE_INIT_COMMAND)
     return tuple(argv)
@@ -602,7 +677,9 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
         session_id = uuid.uuid4()
         container_id = _container_name_for_session(session_id)
 
-        await self._run_create(options=options, container_id=container_id)
+        await self._run_create(
+            options=options, container_id=container_id, manifest=manifest
+        )
         await self._run_start(cli=options.cli, container_id=container_id)
 
         snapshot_instance = resolve_snapshot(snapshot, str(session_id))
@@ -650,7 +727,11 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
                 exposed_ports=state.exposed_ports,
                 cli=state.cli,
             )
-            await self._run_create(options=options, container_id=state.container_id)
+            await self._run_create(
+                options=options,
+                container_id=state.container_id,
+                manifest=state.manifest,
+            )
             state.workspace_root_ready = False
 
         inner = AppleContainerSandboxSession(state=state)
@@ -666,8 +747,11 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
         *,
         options: AppleContainerSandboxClientOptions,
         container_id: str,
+        manifest: Manifest | None = None,
     ) -> None:
-        argv = _build_create_argv(container_id=container_id, options=options)
+        argv = _build_create_argv(
+            container_id=container_id, options=options, manifest=manifest
+        )
         result = await _run_container_cli(options.cli, *argv)
         if not result.ok():
             raise AppleContainerCommandError(command=argv, result=result)

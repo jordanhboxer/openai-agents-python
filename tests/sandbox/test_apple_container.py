@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 
-from agents.sandbox.errors import ExecTimeoutError, ExecTransportError
+from agents.sandbox.errors import ExecTimeoutError, ExecTransportError, MountConfigError
 
 # The backend module is only importable on macOS. Tests that require it run on
 # darwin only; cross-platform tests live alongside test_sandboxes_import.py.
@@ -1116,6 +1116,111 @@ async def test_resolve_exposed_port_raises_for_unconfigured_port() -> None:
 
     with pytest.raises(ExposedPortUnavailableError):
         await session.resolve_exposed_port(9999)
+
+
+def _manifest_with_s3_files_mount() -> Any:
+    """Build a manifest that needs CAP_SYS_ADMIN but not /dev/fuse."""
+
+    from agents.sandbox import Manifest
+    from agents.sandbox.entries.mounts import (
+        InContainerMountStrategy,
+        S3FilesMountPattern,
+    )
+    from agents.sandbox.entries.mounts.providers.s3_files import S3FilesMount
+
+    mount = S3FilesMount(
+        file_system_id="fs-12345",
+        mount_strategy=InContainerMountStrategy(pattern=S3FilesMountPattern()),
+    )
+    return Manifest(entries={Path("data"): mount})
+
+
+def _manifest_with_fuse_mount() -> Any:
+    """Build a manifest that requires /dev/fuse access."""
+
+    from agents.sandbox import Manifest
+    from agents.sandbox.entries.mounts import (
+        FuseMountPattern,
+        InContainerMountStrategy,
+    )
+    from agents.sandbox.entries.mounts.providers.azure_blob import AzureBlobMount
+
+    mount = AzureBlobMount(
+        account="acct",
+        container="ctr",
+        mount_strategy=InContainerMountStrategy(pattern=FuseMountPattern()),
+    )
+    return Manifest(entries={Path("data"): mount})
+
+
+@pytest.mark.asyncio
+async def test_client_create_adds_sys_admin_for_nfs_style_mounts(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),
+        (b"", b"", 0),
+        (b"", b"", 0),
+    )
+
+    options = AppleContainerSandboxClientOptions(image="python:3.12-slim")
+    manifest = _manifest_with_s3_files_mount()
+
+    await AppleContainerSandboxClient().create(options=options, manifest=manifest)
+
+    create_argv = calls[1]["args"]
+    assert "--cap-add" in create_argv
+    assert create_argv[create_argv.index("--cap-add") + 1] == "SYS_ADMIN"
+
+
+@pytest.mark.asyncio
+async def test_client_create_rejects_fuse_mounts_with_mount_config_error(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(monkeypatch, (b"running\n", b"", 0))
+
+    options = AppleContainerSandboxClientOptions(image="python:3.12-slim")
+    manifest = _manifest_with_fuse_mount()
+
+    with pytest.raises(MountConfigError, match="/dev/fuse"):
+        await AppleContainerSandboxClient().create(options=options, manifest=manifest)
+
+    # The preflight ran but `container create` was never invoked.
+    assert [c["args"][1] for c in calls if len(c["args"]) >= 2] == ["system"]
+
+
+@pytest.mark.asyncio
+async def test_client_create_omits_sys_admin_when_manifest_has_no_mounts(
+    monkeypatch,
+) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),
+        (b"", b"", 0),
+        (b"", b"", 0),
+    )
+
+    await AppleContainerSandboxClient().create(
+        options=AppleContainerSandboxClientOptions(image="python:3.12-slim")
+    )
+
+    create_argv = calls[1]["args"]
+    assert "--cap-add" not in create_argv
 
 
 @pytest.mark.asyncio
