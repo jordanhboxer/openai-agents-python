@@ -25,11 +25,13 @@ if (
 import asyncio
 import io
 import json
+import shlex
 import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+from ..errors import ExecTimeoutError, ExecTransportError
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -244,17 +246,22 @@ _NOT_IMPLEMENTED_MESSAGE = (
 class AppleContainerSandboxSession(BaseSandboxSession):
     """Sandbox session backed by Apple's ``container`` CLI.
 
-    Lifecycle (``create``/``start``/``stop``/``delete``/``inspect``) is wired up;
-    execution, file I/O, workspace persistence, exposed ports, mounts, and PTY
-    support are wired in later commits.
+    Lifecycle (``create``/``start``/``stop``/``delete``/``inspect``) and
+    command execution (``container exec``) are wired up; file I/O, workspace
+    persistence, exposed ports, mounts, and PTY support are wired in later commits.
     """
 
     state: AppleContainerSandboxSessionState
     _resume_workspace_probe_pending: bool
+    _workspace_root_ready: bool
 
     def __init__(self, *, state: AppleContainerSandboxSessionState) -> None:
         self.state = state
         self._resume_workspace_probe_pending = False
+        # Mirrors `DockerSandboxSession._workspace_root_ready`: bootstrap exec
+        # calls run before the workspace root exists, so we omit `--workdir`
+        # until `_after_start` flips this to True.
+        self._workspace_root_ready = state.workspace_root_ready
 
     async def _run_host(self, *args: str, input: bytes | None = None) -> ExecResult:
         """Run ``container`` on the host, scoped to this session's configured binary."""
@@ -288,12 +295,82 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         status = entries[0].get("status")
         return status == "running"
 
+    async def _after_start(self) -> None:
+        self._workspace_root_ready = True
+        self._resume_workspace_probe_pending = False
+
+    def _mark_workspace_root_ready_from_probe(self) -> None:
+        super()._mark_workspace_root_ready_from_probe()
+        self._workspace_root_ready = True
+
     async def _exec_internal(
         self,
         *command: str | Path,
         timeout: float | None = None,
     ) -> ExecResult:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        cmd_strs = [str(c) for c in command]
+        argv: list[str] = ["exec"]
+        if self._workspace_root_ready:
+            argv.extend(["--workdir", self.state.manifest.root])
+        argv.append(self.state.container_id)
+        argv.extend(cmd_strs)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.state.cli,
+                *argv,
+                stdin=None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as e:
+            raise ExecTransportError(command=command, cause=e) from e
+
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as e:
+            # Reap the host CLI process before raising so we don't leak it,
+            # then best-effort kill any in-container child the CLI spawned.
+            await self._terminate_exec_process(proc)
+            await self._kill_in_container_command(cmd_strs)
+            raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
+
+        return ExecResult(
+            stdout=stdout or b"",
+            stderr=stderr or b"",
+            exit_code=proc.returncode if proc.returncode is not None else 0,
+        )
+
+    @staticmethod
+    async def _terminate_exec_process(proc: asyncio.subprocess.Process) -> None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+
+    async def _kill_in_container_command(self, cmd_strs: list[str]) -> None:
+        # `container exec` detaches the in-container process from the host CLI
+        # process, so killing the CLI does not propagate. Use `pkill -f` matched
+        # against the original argv to clean up. Silently ignored on failure
+        # (BusyBox without procps, transient races, etc.).
+        if not cmd_strs:
+            return
+        pattern = shlex.join(cmd_strs).replace("'", "'\\''")
+        try:
+            await _run_container_cli(
+                self.state.cli,
+                "exec",
+                self.state.container_id,
+                "sh",
+                "-c",
+                f"pkill -f -- '{pattern}' >/dev/null 2>&1 || true",
+            )
+        except Exception:
+            pass
 
     async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:
         raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)

@@ -5,6 +5,8 @@ from typing import Any, cast
 
 import pytest
 
+from agents.sandbox.errors import ExecTimeoutError, ExecTransportError
+
 # The backend module is only importable on macOS. Tests that require it run on
 # darwin only; cross-platform tests live alongside test_sandboxes_import.py.
 pytestmark = pytest.mark.skipif(
@@ -674,3 +676,122 @@ async def test_session_shutdown_backend_swallows_failures(monkeypatch) -> None:
     session = AppleContainerSandboxSession(state=_make_session_state())
     # Should not raise even when the underlying CLI fails.
     await session._shutdown_backend()
+
+
+@pytest.mark.asyncio
+async def test_exec_internal_omits_workdir_during_bootstrap(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    calls = _patch_subprocess_exec(monkeypatch, (b"hello\n", b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    # _workspace_root_ready defaults to False until `_after_start` runs.
+    result = await session._exec_internal("sh", "-c", "echo hi")
+
+    assert result.ok()
+    assert result.stdout == b"hello\n"
+    argv = calls[0]["args"]
+    assert argv[:2] == ("container", "exec")
+    assert "--workdir" not in argv
+    assert argv[2] == "agents-test-1"
+    assert argv[-3:] == ("sh", "-c", "echo hi")
+
+
+@pytest.mark.asyncio
+async def test_exec_internal_passes_workdir_after_start(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    calls = _patch_subprocess_exec(monkeypatch, (b"", b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    await session._after_start()
+    await session._exec_internal("ls")
+
+    argv = calls[0]["args"]
+    assert "--workdir" in argv
+    workdir_value = argv[argv.index("--workdir") + 1]
+    assert workdir_value == session.state.manifest.root
+
+
+@pytest.mark.asyncio
+async def test_exec_internal_propagates_exit_code_and_stderr(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b"", b"boom\n", 42))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    result = await session._exec_internal("sh", "-c", "exit 42")
+
+    assert not result.ok()
+    assert result.exit_code == 42
+    assert result.stderr == b"boom\n"
+
+
+@pytest.mark.asyncio
+async def test_exec_internal_raises_timeout_and_attempts_cleanup(monkeypatch) -> None:
+    import asyncio as _asyncio
+
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    apple_container = _apple_container_any()
+
+    cleanup_calls: list[tuple[Any, ...]] = []
+    kill_calls: list[bool] = []
+
+    class _StuckProcess:
+        returncode: int | None = None
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            raise _asyncio.TimeoutError()
+
+        def kill(self) -> None:
+            kill_calls.append(True)
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return -9
+
+    class _CleanupProcess(_FakeProcess):
+        pass
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+        # First call: the long-running exec we want to time out.
+        if not cleanup_calls:
+            cleanup_calls.append(args)
+            return _StuckProcess()
+        # Second call: the pkill cleanup invocation.
+        cleanup_calls.append(args)
+        return _CleanupProcess(stdout=b"", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+    # ``asyncio.wait_for`` is what raises TimeoutError; force it by making
+    # the stuck process raise immediately so we don't burn real wall time.
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+
+    with pytest.raises(ExecTimeoutError) as excinfo:
+        await session._exec_internal("sleep", "100", timeout=0.5)
+
+    assert excinfo.value.timeout_s == 0.5
+    assert kill_calls == [True]
+    # Two CLI invocations: the original exec + the pkill cleanup.
+    assert len(cleanup_calls) == 2
+    assert cleanup_calls[1][:3] == ("container", "exec", "agents-test-1")
+    pkill_argv = cleanup_calls[1]
+    assert "pkill -f -- 'sleep 100'" in pkill_argv[-1]
+
+
+@pytest.mark.asyncio
+async def test_exec_internal_wraps_oserror_as_transport_error(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    apple_container = _apple_container_any()
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+        raise FileNotFoundError("container binary vanished")
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    with pytest.raises(ExecTransportError):
+        await session._exec_internal("ls")
