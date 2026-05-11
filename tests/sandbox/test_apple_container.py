@@ -1059,6 +1059,66 @@ async def test_hydrate_workspace_propagates_cli_failure(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_client_create_publishes_exposed_ports(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),
+        (b"", b"", 0),
+        (b"", b"", 0),
+    )
+
+    options = AppleContainerSandboxClientOptions(
+        image="python:3.12-slim",
+        exposed_ports=(8000, 9090),
+    )
+    session = await AppleContainerSandboxClient().create(options=options)
+
+    create_argv = calls[1]["args"]
+    publish_flags = [
+        (create_argv[i], create_argv[i + 1])
+        for i in range(len(create_argv) - 1)
+        if create_argv[i] == "--publish"
+    ]
+    assert publish_flags == [
+        ("--publish", "127.0.0.1:8000:8000/tcp"),
+        ("--publish", "127.0.0.1:9090:9090/tcp"),
+    ]
+    assert session._inner.state.exposed_ports == (8000, 9090)
+
+
+@pytest.mark.asyncio
+async def test_resolve_exposed_port_returns_loopback_endpoint() -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+    from agents.sandbox.types import ExposedPortEndpoint
+
+    session = AppleContainerSandboxSession(
+        state=_make_session_state(exposed_ports=(8080,)),
+    )
+    endpoint = await session.resolve_exposed_port(8080)
+
+    assert endpoint == ExposedPortEndpoint(host="127.0.0.1", port=8080, tls=False)
+
+
+@pytest.mark.asyncio
+async def test_resolve_exposed_port_raises_for_unconfigured_port() -> None:
+    from agents.sandbox.errors import ExposedPortUnavailableError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(
+        state=_make_session_state(exposed_ports=(8080,)),
+    )
+
+    with pytest.raises(ExposedPortUnavailableError):
+        await session.resolve_exposed_port(9999)
+
+
+@pytest.mark.asyncio
 async def test_runtime_helpers_includes_resolve_workspace_path() -> None:
     from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
     from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER

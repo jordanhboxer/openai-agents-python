@@ -46,7 +46,7 @@ from ..session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelp
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
-from ..types import ExecResult, User
+from ..types import ExecResult, ExposedPortEndpoint, User
 from ..util.tar_utils import UnsafeTarMemberError, validate_tarfile
 from ..workspace_paths import posix_path_for_error, sandbox_path_str
 
@@ -170,6 +170,12 @@ def _build_create_argv(
         argv.append("--rosetta")
     if options.platform is not None:
         argv.extend(["--platform", options.platform])
+    # Bind each exposed port to the loopback interface so the host can reach it
+    # without exposing the container externally. The container-side and host-
+    # side ports are kept identical so `_resolve_exposed_port` can return a
+    # deterministic endpoint without re-parsing CLI output.
+    for port in options.exposed_ports:
+        argv.extend(["--publish", f"127.0.0.1:{port}:{port}/tcp"])
     argv.append(options.image)
     argv.extend(_IDLE_INIT_COMMAND)
     return tuple(argv)
@@ -318,6 +324,13 @@ class AppleContainerSandboxSession(BaseSandboxSession):
     def _mark_workspace_root_ready_from_probe(self) -> None:
         super()._mark_workspace_root_ready_from_probe()
         self._workspace_root_ready = True
+
+    async def _resolve_exposed_port(self, port: int) -> ExposedPortEndpoint:
+        # `create()` binds each port to `127.0.0.1:<port>:<port>/tcp`, so the
+        # mapping is deterministic and there is no published-port table to
+        # parse. The base session enforces "is this port configured?" before
+        # calling this method, so we never reach here for an unknown port.
+        return ExposedPortEndpoint(host="127.0.0.1", port=port, tls=False)
 
     def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
         return (RESOLVE_WORKSPACE_PATH_HELPER,)
