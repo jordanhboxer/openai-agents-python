@@ -108,11 +108,11 @@ async def _run_container_cli(
     )
 
 
-# A trivial command that keeps the container alive so we can `container exec` into
-# it for the lifetime of the session. POSIX `sleep` accepts integer seconds in
-# BusyBox-derived images (e.g. Alpine), and the outer loop guards against the
-# rare host that caps `sleep` durations.
-_IDLE_INIT_COMMAND: tuple[str, ...] = ("sh", "-c", "while :; do sleep 3600; done")
+# A trivial blocking command that keeps the container alive so we can
+# `container exec` into it for the lifetime of the session. Mirrors the Docker
+# backend's `entrypoint=["tail"], command=["-f", "/dev/null"]` and works on
+# both GNU coreutils and BusyBox-derived images (e.g. Alpine).
+_IDLE_INIT_COMMAND: tuple[str, ...] = ("tail", "-f", "/dev/null")
 
 _CONTAINER_NAME_PREFIX = "agents-sandbox"
 

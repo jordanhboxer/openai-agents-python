@@ -209,7 +209,7 @@ async def test_client_create_provisions_and_starts_container(monkeypatch) -> Non
     )
     assert "python:3.12-slim" in create_call["args"]
     # The init command should keep the container alive so `exec` works.
-    assert "while :; do sleep 3600; done" in create_call["args"]
+    assert create_call["args"][-3:] == ("tail", "-f", "/dev/null")
 
     start_call = calls[2]
     assert start_call["args"] == ("container", "start", state.container_id)
