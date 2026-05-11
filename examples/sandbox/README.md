@@ -55,5 +55,7 @@ focused changes.
 ## Shared files
 
 - [`docker/`](./docker/) contains Docker-specific helper examples.
+- [`apple_container/`](./apple_container/) contains Apple-`container`-backed
+  sandbox examples for macOS 26+ on Apple Silicon.
 - [`misc/`](./misc/) contains reusable support code and tiny reference tools
   used by several sandbox examples.
