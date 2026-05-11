@@ -24,15 +24,17 @@ if (
 
 import asyncio
 import io
+import json
 import shutil
+import uuid
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ..snapshot import SnapshotBase, SnapshotSpec
+from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, User
 
 
@@ -50,6 +52,22 @@ class AppleContainerCliNotFoundError(RuntimeError):
 
 class AppleContainerSystemNotRunningError(RuntimeError):
     """Raised when Apple's ``container`` helper service is not running."""
+
+
+class AppleContainerCommandError(RuntimeError):
+    """Raised when a lifecycle subcommand (create/start/stop/delete) returns non-zero.
+
+    The CLI's stderr is forwarded verbatim so the user sees the underlying reason
+    (image fetch failures, invalid resource flags, permission issues, etc.).
+    """
+
+    def __init__(self, *, command: tuple[str, ...], result: ExecResult) -> None:
+        self.command = command
+        self.result = result
+        stderr_text = result.stderr.decode("utf-8", errors="replace").strip()
+        stdout_text = result.stdout.decode("utf-8", errors="replace").strip()
+        detail = stderr_text or stdout_text or f"exit code {result.exit_code}"
+        super().__init__(f"`container {' '.join(command)}` failed: {detail}")
 
 
 def _resolve_apple_container_cli(cli: str = "container") -> str:
@@ -88,6 +106,70 @@ async def _run_container_cli(
         stderr=stderr or b"",
         exit_code=proc.returncode if proc.returncode is not None else 0,
     )
+
+
+# A trivial command that keeps the container alive so we can `container exec` into
+# it for the lifetime of the session. POSIX `sleep` accepts integer seconds in
+# BusyBox-derived images (e.g. Alpine), and the outer loop guards against the
+# rare host that caps `sleep` durations.
+_IDLE_INIT_COMMAND: tuple[str, ...] = ("sh", "-c", "while :; do sleep 3600; done")
+
+_CONTAINER_NAME_PREFIX = "agents-sandbox"
+
+
+def _container_name_for_session(session_id: uuid.UUID) -> str:
+    """Return a deterministic, CLI-valid container ID for *session_id*.
+
+    Apple's ``container create`` validates the name; ``[A-Za-z0-9_-]+`` is safe.
+    """
+
+    return f"{_CONTAINER_NAME_PREFIX}-{session_id.hex}"
+
+
+def _build_create_argv(
+    *,
+    container_id: str,
+    options: "AppleContainerSandboxClientOptions",
+) -> tuple[str, ...]:
+    """Assemble the ``container create`` argv for an :class:`AppleContainerSandboxClientOptions`.
+
+    Resource and platform flags are appended only when set so the CLI uses its
+    own defaults otherwise. The image and init-process arguments are positional
+    and must come last per ``container create`` syntax.
+    """
+
+    argv: list[str] = ["create", "--name", container_id, "--init"]
+    if options.cpus is not None:
+        argv.extend(["--cpus", str(options.cpus)])
+    if options.memory is not None:
+        argv.extend(["--memory", options.memory])
+    if options.rosetta:
+        argv.append("--rosetta")
+    if options.platform is not None:
+        argv.extend(["--platform", options.platform])
+    argv.append(options.image)
+    argv.extend(_IDLE_INIT_COMMAND)
+    return tuple(argv)
+
+
+async def _container_inspect(cli: str, container_id: str) -> list[dict[str, Any]] | None:
+    """Return ``container inspect`` output as a list, or ``None`` when missing.
+
+    Apple's ``container inspect`` filters its in-memory list by ID and prints a
+    JSON array (empty if no match). A non-zero exit, malformed JSON, or empty
+    array all map to ``None`` so callers can use a single "does it exist?" check.
+    """
+
+    result = await _run_container_cli(cli, "inspect", container_id)
+    if not result.ok():
+        return None
+    try:
+        payload = json.loads(result.stdout.decode("utf-8", errors="replace") or "null")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, list) or not payload:
+        return None
+    return [entry for entry in payload if isinstance(entry, dict)]
 
 
 async def _assert_container_system_running(cli: str = "container") -> None:
@@ -162,20 +244,49 @@ _NOT_IMPLEMENTED_MESSAGE = (
 class AppleContainerSandboxSession(BaseSandboxSession):
     """Sandbox session backed by Apple's ``container`` CLI.
 
-    This scaffold registers the backend type so :class:`SandboxSessionState`
-    serialization round-trips work. Lifecycle, execution, file I/O, workspace
-    persistence, exposed ports, mounts, and PTY support are wired in later commits.
+    Lifecycle (``create``/``start``/``stop``/``delete``/``inspect``) is wired up;
+    execution, file I/O, workspace persistence, exposed ports, mounts, and PTY
+    support are wired in later commits.
     """
 
     state: AppleContainerSandboxSessionState
+    _resume_workspace_probe_pending: bool
 
     def __init__(self, *, state: AppleContainerSandboxSessionState) -> None:
         self.state = state
+        self._resume_workspace_probe_pending = False
 
     async def _run_host(self, *args: str, input: bytes | None = None) -> ExecResult:
         """Run ``container`` on the host, scoped to this session's configured binary."""
 
         return await _run_container_cli(self.state.cli, *args, input=input)
+
+    async def _ensure_backend_started(self) -> None:
+        # Skip the start call when the container is already running so resume()
+        # paths and double-starts stay idempotent.
+        if await self.running():
+            return
+        result = await self._run_host("start", self.state.container_id)
+        if not result.ok():
+            raise AppleContainerCommandError(
+                command=("start", self.state.container_id),
+                result=result,
+            )
+
+    async def _shutdown_backend(self) -> None:
+        # Best-effort: a missing or already-stopped container should not block
+        # shutdown. The 5s grace mirrors Apple's CLI default and Docker's.
+        try:
+            await self._run_host("stop", "--time", "5", self.state.container_id)
+        except Exception:
+            pass
+
+    async def running(self) -> bool:
+        entries = await _container_inspect(self.state.cli, self.state.container_id)
+        if entries is None:
+            return False
+        status = entries[0].get("status")
+        return status == "running"
 
     async def _exec_internal(
         self,
@@ -194,9 +305,6 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         *,
         user: str | User | None = None,
     ) -> None:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
-
-    async def running(self) -> bool:
         raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
 
     async def persist_workspace(self) -> io.IOBase:
@@ -219,16 +327,86 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
         manifest: Manifest | None = None,
         options: AppleContainerSandboxClientOptions,
     ) -> SandboxSession:
-        # Surface install and service-startup issues before later commits provision
-        # containers for real, so users get the actionable error early.
         await _assert_container_system_running(options.cli)
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        manifest = manifest or Manifest()
+        session_id = uuid.uuid4()
+        container_id = _container_name_for_session(session_id)
+
+        await self._run_create(options=options, container_id=container_id)
+        await self._run_start(cli=options.cli, container_id=container_id)
+
+        snapshot_instance = resolve_snapshot(snapshot, str(session_id))
+        state = AppleContainerSandboxSessionState(
+            session_id=session_id,
+            snapshot=snapshot_instance,
+            manifest=manifest,
+            image=options.image,
+            container_id=container_id,
+            cli=options.cli,
+            exposed_ports=options.exposed_ports,
+        )
+        inner = AppleContainerSandboxSession(state=state)
+        return self._wrap_session(inner)
 
     async def delete(self, session: SandboxSession) -> SandboxSession:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        inner = session._inner
+        if not isinstance(inner, AppleContainerSandboxSession):
+            raise TypeError(
+                "AppleContainerSandboxClient.delete expects an AppleContainerSandboxSession"
+            )
+        # Best-effort: surface the shutdown call but never block deletion on it.
+        try:
+            await inner.shutdown()
+        except Exception:
+            pass
+        await _run_container_cli(
+            inner.state.cli, "delete", "--force", inner.state.container_id
+        )
+        return session
 
     async def resume(self, state: SandboxSessionState) -> SandboxSession:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        if not isinstance(state, AppleContainerSandboxSessionState):
+            raise TypeError(
+                "AppleContainerSandboxClient.resume expects an AppleContainerSandboxSessionState"
+            )
+        await _assert_container_system_running(state.cli)
+        existing = await _container_inspect(state.cli, state.container_id)
+        reused = existing is not None
+        if not reused:
+            # The original container is gone; recreate with the same ID so any
+            # downstream references (manifest, snapshot id, ...) stay stable.
+            options = AppleContainerSandboxClientOptions(
+                image=state.image,
+                exposed_ports=state.exposed_ports,
+                cli=state.cli,
+            )
+            await self._run_create(options=options, container_id=state.container_id)
+            state.workspace_root_ready = False
+
+        inner = AppleContainerSandboxSession(state=state)
+        inner._resume_workspace_probe_pending = True
+        inner._set_start_state_preserved(reused)
+        return self._wrap_session(inner)
 
     def deserialize_session_state(self, payload: dict[str, object]) -> SandboxSessionState:
         return AppleContainerSandboxSessionState.model_validate(payload)
+
+    @staticmethod
+    async def _run_create(
+        *,
+        options: AppleContainerSandboxClientOptions,
+        container_id: str,
+    ) -> None:
+        argv = _build_create_argv(container_id=container_id, options=options)
+        result = await _run_container_cli(options.cli, *argv)
+        if not result.ok():
+            raise AppleContainerCommandError(command=argv, result=result)
+
+    @staticmethod
+    async def _run_start(*, cli: str, container_id: str) -> None:
+        result = await _run_container_cli(cli, "start", container_id)
+        if not result.ok():
+            raise AppleContainerCommandError(
+                command=("start", container_id),
+                result=result,
+            )

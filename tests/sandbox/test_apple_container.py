@@ -174,22 +174,45 @@ async def test_client_create_surfaces_missing_cli_before_not_implemented(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_client_create_falls_through_to_not_implemented_when_preflight_passes(
-    monkeypatch,
-) -> None:
+async def test_client_create_provisions_and_starts_container(monkeypatch) -> None:
     from agents.sandbox.sandboxes.apple_container import (
         AppleContainerSandboxClient,
         AppleContainerSandboxClientOptions,
+        AppleContainerSandboxSession,
     )
 
     _patch_cli_present(monkeypatch)
-    _patch_subprocess_exec(monkeypatch, (b"running\n", b"", 0))
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # system status preflight
+        (b"agents-sandbox-xyz\n", b"", 0),  # container create
+        (b"", b"", 0),  # container start
+    )
 
     client = AppleContainerSandboxClient()
     options = AppleContainerSandboxClientOptions(image="python:3.12-slim")
 
-    with pytest.raises(NotImplementedError, match="being built up incrementally"):
-        await client.create(options=options)
+    session = await client.create(options=options)
+
+    assert isinstance(session._inner, AppleContainerSandboxSession)
+    state = session._inner.state
+    assert state.image == "python:3.12-slim"
+    assert state.container_id.startswith("agents-sandbox-")
+
+    create_call = calls[1]
+    assert create_call["args"][:5] == (
+        "container",
+        "create",
+        "--name",
+        state.container_id,
+        "--init",
+    )
+    assert "python:3.12-slim" in create_call["args"]
+    # The init command should keep the container alive so `exec` works.
+    assert "while :; do sleep 3600; done" in create_call["args"]
+
+    start_call = calls[2]
+    assert start_call["args"] == ("container", "start", state.container_id)
 
 
 @pytest.mark.asyncio
@@ -340,3 +363,314 @@ async def test_session_run_host_uses_state_cli_binary(monkeypatch) -> None:
     assert result.ok()
     assert result.stdout == b"ok\n"
     assert calls[0]["args"] == ("my-container", "inspect", "agents-test-1")
+
+
+def _make_session_state(
+    *,
+    container_id: str = "agents-test-1",
+    cli: str = "container",
+    image: str = "python:3.12-slim",
+    exposed_ports: tuple[int, ...] = (),
+) -> Any:
+    from agents.sandbox import Manifest
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+
+    return AppleContainerSandboxSessionState(
+        snapshot=NoopSnapshot(id="test"),
+        manifest=Manifest(),
+        image=image,
+        container_id=container_id,
+        cli=cli,
+        exposed_ports=exposed_ports,
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_create_resource_flags_propagate(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # preflight
+        (b"agents-sandbox-xyz\n", b"", 0),  # create
+        (b"", b"", 0),  # start
+    )
+
+    options = AppleContainerSandboxClientOptions(
+        image="python:3.12-slim",
+        cpus=2,
+        memory="2G",
+        rosetta=True,
+        platform="linux/amd64",
+    )
+    await AppleContainerSandboxClient().create(options=options)
+
+    create_argv = calls[1]["args"]
+    assert "--cpus" in create_argv and "2" in create_argv
+    assert "--memory" in create_argv and "2G" in create_argv
+    assert "--rosetta" in create_argv
+    assert "--platform" in create_argv and "linux/amd64" in create_argv
+
+
+@pytest.mark.asyncio
+async def test_client_create_raises_on_create_failure(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerCommandError,
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # preflight
+        (b"", b"image not found\n", 1),  # create fails
+    )
+
+    with pytest.raises(AppleContainerCommandError, match="image not found"):
+        await AppleContainerSandboxClient().create(
+            options=AppleContainerSandboxClientOptions(image="missing:latest")
+        )
+
+
+@pytest.mark.asyncio
+async def test_client_create_raises_on_start_failure(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerCommandError,
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+    )
+
+    _patch_cli_present(monkeypatch)
+    _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # preflight
+        (b"ok\n", b"", 0),  # create
+        (b"", b"network bind failed\n", 1),  # start fails
+    )
+
+    with pytest.raises(AppleContainerCommandError, match="network bind failed"):
+        await AppleContainerSandboxClient().create(
+            options=AppleContainerSandboxClientOptions(image="python:3.12-slim")
+        )
+
+
+@pytest.mark.asyncio
+async def test_client_delete_runs_force_delete(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxSession,
+    )
+    from agents.sandbox.session import SandboxSession
+
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"", b"", 0),  # stop (from shutdown)
+        (b"", b"", 0),  # delete
+    )
+
+    state = _make_session_state(container_id="agents-test-delete")
+    inner = AppleContainerSandboxSession(state=state)
+    session = SandboxSession(inner)
+
+    returned = await AppleContainerSandboxClient().delete(session)
+
+    assert returned is session
+    delete_call = next(
+        c for c in calls if len(c["args"]) >= 2 and c["args"][1] == "delete"
+    )
+    assert delete_call["args"] == (
+        "container",
+        "delete",
+        "--force",
+        "agents-test-delete",
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_resume_reattaches_when_container_exists(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxSession,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # preflight
+        (b'[{"status":"stopped"}]\n', b"", 0),  # inspect: container exists
+    )
+
+    state = _make_session_state(container_id="agents-test-resume")
+    session = await AppleContainerSandboxClient().resume(state)
+
+    inner = session._inner
+    assert isinstance(inner, AppleContainerSandboxSession)
+    assert inner._start_workspace_state_preserved is True
+    # Only the preflight and the inspect call; no create issued.
+    assert [c["args"][1] for c in calls if len(c["args"]) >= 2] == ["system", "inspect"]
+
+
+@pytest.mark.asyncio
+async def test_client_resume_recreates_when_container_missing(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxSession,
+    )
+
+    _patch_cli_present(monkeypatch)
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b"running\n", b"", 0),  # preflight
+        (b"[]\n", b"", 0),  # inspect: empty -> missing
+        (b"", b"", 0),  # create
+    )
+
+    state = _make_session_state(container_id="agents-test-recreate")
+    state.workspace_root_ready = True
+    session = await AppleContainerSandboxClient().resume(state)
+
+    inner = session._inner
+    assert isinstance(inner, AppleContainerSandboxSession)
+    # Recreation forces a workspace reapply on the next start.
+    assert inner.state.workspace_root_ready is False
+    assert inner._start_workspace_state_preserved is False
+    create_call = next(
+        c for c in calls if len(c["args"]) >= 2 and c["args"][1] == "create"
+    )
+    assert "agents-test-recreate" in create_call["args"]
+
+
+@pytest.mark.asyncio
+async def test_client_resume_rejects_foreign_state() -> None:
+    from typing import Literal
+
+    from agents.sandbox import Manifest
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxClient
+    from agents.sandbox.session import SandboxSessionState
+    from agents.sandbox.snapshot import NoopSnapshot
+
+    class _OtherState(SandboxSessionState):
+        type: Literal["other-backend"] = "other-backend"
+
+    state = _OtherState(snapshot=NoopSnapshot(id="x"), manifest=Manifest())
+    with pytest.raises(TypeError, match="AppleContainerSandboxSessionState"):
+        await AppleContainerSandboxClient().resume(state)
+
+
+@pytest.mark.asyncio
+async def test_session_running_returns_true_for_status_running(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b'[{"status":"running"}]\n', b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    assert await session.running() is True
+
+
+@pytest.mark.asyncio
+async def test_session_running_returns_false_for_status_stopped(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b'[{"status":"stopped"}]\n', b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    assert await session.running() is False
+
+
+@pytest.mark.asyncio
+async def test_session_running_returns_false_when_inspect_fails(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b"", b"not found\n", 1))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    assert await session.running() is False
+
+
+@pytest.mark.asyncio
+async def test_session_running_returns_false_for_empty_inspect_array(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b"[]\n", b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    assert await session.running() is False
+
+
+@pytest.mark.asyncio
+async def test_session_ensure_backend_started_is_idempotent(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b'[{"status":"running"}]\n', b"", 0),  # running() probe
+    )
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    await session._ensure_backend_started()
+
+    # Only the inspect call was made; no `start` issued.
+    assert [c["args"][1] for c in calls] == ["inspect"]
+
+
+@pytest.mark.asyncio
+async def test_session_ensure_backend_started_invokes_start_when_stopped(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    calls = _patch_subprocess_exec(
+        monkeypatch,
+        (b'[{"status":"stopped"}]\n', b"", 0),  # running() probe
+        (b"", b"", 0),  # start
+    )
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    await session._ensure_backend_started()
+
+    assert calls[1]["args"] == ("container", "start", "agents-test-1")
+
+
+@pytest.mark.asyncio
+async def test_session_ensure_backend_started_raises_on_start_failure(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerCommandError,
+        AppleContainerSandboxSession,
+    )
+
+    _patch_subprocess_exec(
+        monkeypatch,
+        (b'[{"status":"stopped"}]\n', b"", 0),
+        (b"", b"boot failed\n", 1),
+    )
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    with pytest.raises(AppleContainerCommandError, match="boot failed"):
+        await session._ensure_backend_started()
+
+
+@pytest.mark.asyncio
+async def test_session_shutdown_backend_uses_grace_period(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    calls = _patch_subprocess_exec(monkeypatch, (b"", b"", 0))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    await session._shutdown_backend()
+
+    assert calls[0]["args"] == ("container", "stop", "--time", "5", "agents-test-1")
+
+
+@pytest.mark.asyncio
+async def test_session_shutdown_backend_swallows_failures(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    _patch_subprocess_exec(monkeypatch, (b"", b"container gone\n", 1))
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    # Should not raise even when the underlying CLI fails.
+    await session._shutdown_backend()
