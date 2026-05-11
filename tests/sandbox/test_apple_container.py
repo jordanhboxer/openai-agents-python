@@ -918,6 +918,146 @@ async def test_write_raises_workspace_archive_write_error_on_failure(monkeypatch
         await session.write(Path("/workspace/out.txt"), io.BytesIO(b"x"))
 
 
+def _make_simple_tar(members: dict[str, bytes]) -> bytes:
+    """Build a tar archive in-memory from a ``{name: bytes}`` mapping."""
+
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, body in members.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_persist_workspace_emits_tar_argv_with_excludes(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    archive_bytes = _make_simple_tar({"hello.txt": b"hi\n"})
+    calls = _patch_subprocess_exec(monkeypatch, (archive_bytes, b"", 0))
+
+    monkeypatch.setattr(
+        session,
+        "_persist_workspace_skip_relpaths",
+        lambda: {Path("ephemeral/mount-a"), Path("cache")},
+    )
+
+    stream = await session.persist_workspace()
+
+    assert isinstance(stream, io.BytesIO)
+    assert stream.read() == archive_bytes
+    argv = calls[0]["args"]
+    assert argv[:2] == ("container", "exec")
+    assert "tar" in argv and "-C" in argv and "-cf" in argv and "-" in argv
+    # Excludes appear sorted so the argv is deterministic.
+    excludes = [a for a in argv if a.startswith("--exclude=")]
+    assert excludes == ["--exclude=./cache", "--exclude=./ephemeral/mount-a"]
+    assert argv[-1] == "."
+
+
+@pytest.mark.asyncio
+async def test_persist_workspace_raises_workspace_archive_read_on_failure(monkeypatch) -> None:
+    from agents.sandbox.errors import WorkspaceArchiveReadError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    _patch_subprocess_exec(monkeypatch, (b"", b"tar: read error\n", 2))
+
+    with pytest.raises(WorkspaceArchiveReadError):
+        await session.persist_workspace()
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_pipes_archive_into_container(monkeypatch) -> None:
+    import io
+
+    apple_container = _apple_container_any()
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+
+    archive_bytes = _make_simple_tar({"a.txt": b"alpha", "b.txt": b"beta"})
+
+    captured_inputs: list[bytes | None] = []
+    captured_calls: list[dict[str, Any]] = []
+
+    class _RecordingProcess(_FakeProcess):
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            captured_inputs.append(input)
+            return await super().communicate(input)
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        captured_calls.append({"args": tuple(args), "kwargs": kwargs})
+        return _RecordingProcess(stdout=b"", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+
+    await session.hydrate_workspace(io.BytesIO(archive_bytes))
+
+    assert captured_inputs == [archive_bytes]
+    argv = captured_calls[0]["args"]
+    assert argv[:3] == ("container", "exec", "--interactive")
+    assert any('tar -C "$1" -xf -' in part for part in argv)
+    assert argv[-1] == session.state.manifest.root
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_rejects_path_traversal(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.errors import WorkspaceArchiveWriteError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+
+    # `../escape` is rejected by `validate_tarfile` so the CLI must never be
+    # invoked. The fake exec asserts this by recording any call.
+    calls = _patch_subprocess_exec(monkeypatch, (b"", b"", 0))
+    malicious = _make_simple_tar({"../escape": b"x"})
+
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(malicious))
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_raises_on_malformed_tar(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.errors import WorkspaceArchiveWriteError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    _patch_subprocess_exec(monkeypatch)
+
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(b"this is not a tar"))
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workspace_propagates_cli_failure(monkeypatch) -> None:
+    import io
+
+    from agents.sandbox.errors import WorkspaceArchiveWriteError
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    _patch_subprocess_exec(monkeypatch, (b"", b"disk full\n", 1))
+
+    archive_bytes = _make_simple_tar({"a.txt": b"alpha"})
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(archive_bytes))
+
+
 @pytest.mark.asyncio
 async def test_runtime_helpers_includes_resolve_workspace_path() -> None:
     from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession

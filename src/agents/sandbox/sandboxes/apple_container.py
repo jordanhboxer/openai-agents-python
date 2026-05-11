@@ -27,6 +27,7 @@ import io
 import json
 import shlex
 import shutil
+import tarfile
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +35,7 @@ from typing import Any, Literal
 from ..errors import (
     ExecTimeoutError,
     ExecTransportError,
+    WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
 )
@@ -45,7 +47,8 @@ from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, User
-from ..workspace_paths import sandbox_path_str
+from ..util.tar_utils import UnsafeTarMemberError, validate_tarfile
+from ..workspace_paths import posix_path_for_error, sandbox_path_str
 
 
 def _apple_container_install_hint() -> str:
@@ -256,11 +259,6 @@ class AppleContainerSandboxClientOptions(BaseSandboxClientOptions):
         )
 
 
-_NOT_IMPLEMENTED_MESSAGE = (
-    "AppleContainerSandbox is being built up incrementally; this capability is not wired in yet."
-)
-
-
 class AppleContainerSandboxSession(BaseSandboxSession):
     """Sandbox session backed by Apple's ``container`` CLI.
 
@@ -469,10 +467,108 @@ class AppleContainerSandboxSession(BaseSandboxSession):
             )
 
     async def persist_workspace(self) -> io.IOBase:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        root = self._workspace_root_path()
+        error_root = posix_path_for_error(root)
+        skip = self._persist_workspace_skip_relpaths()
+
+        # `container exec` captures stdout into a single byte string. That's
+        # the same trade-off the Docker backend makes when it stages a copy
+        # before archiving, except here the whole archive lands in host memory
+        # rather than a temp file. For workspaces that outgrow that, we will
+        # need to switch to a streaming pipe in a follow-up.
+        argv: list[str] = [
+            "exec",
+            self.state.container_id,
+            "tar",
+            "-C",
+            sandbox_path_str(root),
+            "-cf",
+            "-",
+        ]
+        # Ephemeral mount targets and other skip paths must not be archived;
+        # passing them as `--exclude=./<rel>` matches the patterns BusyBox and
+        # GNU tar both accept.
+        for rel in sorted(skip):
+            argv.append(f"--exclude=./{rel.as_posix()}")
+        argv.append(".")
+
+        result = await _run_container_cli(self.state.cli, *argv)
+        if not result.ok():
+            raise WorkspaceArchiveReadError(
+                path=error_root,
+                context={
+                    "command": argv,
+                    "stdout": result.stdout.decode("utf-8", errors="replace"),
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                },
+            )
+        return io.BytesIO(result.stdout)
 
     async def hydrate_workspace(self, data: io.IOBase) -> None:
-        raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
+        root = self._workspace_root_path()
+        error_root = posix_path_for_error(root)
+
+        # Drain the incoming archive into bytes. Mirrors the Docker backend's
+        # write-to-temp-file pattern; we keep it in memory because the Apple
+        # CLI's stdin path doesn't let us stream while validating in parallel.
+        body = self._drain_archive_to_bytes(data, error_root=error_root)
+
+        # Validate before piping into the container so a malicious archive
+        # cannot drop files outside the workspace root via `..` or absolute
+        # symlinks. Failure must surface as `WorkspaceArchiveWriteError` so
+        # callers' existing error handling fires.
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tar:
+                validate_tarfile(tar, allow_external_symlink_targets=False)
+        except UnsafeTarMemberError as e:
+            raise WorkspaceArchiveWriteError(
+                path=error_root,
+                context={"reason": e.reason, "member": e.member},
+                cause=e,
+            ) from e
+        except (tarfile.TarError, OSError) as e:
+            raise WorkspaceArchiveWriteError(path=error_root, cause=e) from e
+
+        argv = [
+            "exec",
+            "--interactive",
+            self.state.container_id,
+            "sh",
+            "-c",
+            # `mkdir -p` guards against a freshly-recreated container where
+            # the manifest root has not been re-applied yet, e.g. on resume
+            # after the original container was pruned.
+            'mkdir -p "$1" && tar -C "$1" -xf -',
+            "sh",
+            sandbox_path_str(root),
+        ]
+        result = await _run_container_cli(self.state.cli, *argv, input=body)
+        if not result.ok():
+            raise WorkspaceArchiveWriteError(
+                path=error_root,
+                context={
+                    "command": argv,
+                    "stdout": result.stdout.decode("utf-8", errors="replace"),
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                },
+            )
+
+    @staticmethod
+    def _drain_archive_to_bytes(data: io.IOBase, *, error_root: Path) -> bytes:
+        chunks: list[bytes] = []
+        while True:
+            chunk = data.read(io.DEFAULT_BUFFER_SIZE)
+            if chunk in ("", b""):
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            if not isinstance(chunk, bytes | bytearray):
+                raise WorkspaceArchiveWriteError(
+                    path=error_root,
+                    context={"reason": "non_bytes_tar_payload"},
+                )
+            chunks.append(bytes(chunk))
+        return b"".join(chunks)
 
 
 class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientOptions]):
