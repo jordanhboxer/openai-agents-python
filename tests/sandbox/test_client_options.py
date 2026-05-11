@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Literal
 
 import pytest
@@ -11,6 +12,9 @@ from agents.extensions.sandbox.e2b import E2BSandboxClientOptions
 from agents.sandbox.config import DEFAULT_PYTHON_SANDBOX_IMAGE
 from agents.sandbox.sandboxes import DockerSandboxClientOptions, UnixLocalSandboxClientOptions
 from agents.sandbox.session import BaseSandboxClientOptions
+
+if sys.platform == "darwin":
+    from agents.sandbox.sandboxes import AppleContainerSandboxClientOptions
 
 
 def test_sandbox_client_options_parse_uses_registered_builtin_type() -> None:
@@ -80,6 +84,44 @@ def test_sandbox_client_options_roundtrip_preserves_concrete_type(
 
     assert restored == options
     assert type(restored) is type(options)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="Apple container sandbox is only available on macOS.",
+)
+def test_apple_container_sandbox_client_options_roundtrip() -> None:
+    options = AppleContainerSandboxClientOptions(
+        image=DEFAULT_PYTHON_SANDBOX_IMAGE,
+        exposed_ports=(8080,),
+        cpus=2,
+        memory="2G",
+        rosetta=True,
+    )
+    payload = options.model_dump(mode="json")
+
+    restored = BaseSandboxClientOptions.parse(payload)
+
+    assert restored == options
+    assert type(restored) is AppleContainerSandboxClientOptions
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="Apple container sandbox is only available on macOS.",
+)
+def test_apple_container_sandbox_client_options_parses_dict_payload() -> None:
+    parsed = BaseSandboxClientOptions.parse(
+        {
+            "type": "apple_container",
+            "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
+            "exposed_ports": [8080],
+        }
+    )
+
+    assert parsed == AppleContainerSandboxClientOptions(
+        image=DEFAULT_PYTHON_SANDBOX_IMAGE, exposed_ports=(8080,)
+    )
 
 
 def test_sandbox_client_options_parse_rejects_unknown_type() -> None:

@@ -8,6 +8,7 @@ fields, or the ``type`` discriminator under ``exclude_unset``.
 from __future__ import annotations
 
 import json
+import sys
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -188,3 +189,27 @@ class TestSandboxSessionStateRoundTrip:
                 custom_field="my-value",
                 exposed_ports=raw_ports,  # type: ignore[arg-type]
             )
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="Apple container sandbox is only available on macOS.",
+)
+def test_apple_container_state_roundtrips_through_registry() -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSessionState
+
+    original = AppleContainerSandboxSessionState(
+        session_id=uuid.UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+        snapshot=LocalSnapshot(id="snap-apple", base_path=Path("/tmp/snapshots")),
+        manifest=Manifest(),
+        image="python:3.12-slim",
+        container_id="agents-test-1",
+    )
+    payload = json.loads(original.model_dump_json())
+
+    reconstructed = SandboxSessionState.parse(payload)
+
+    assert type(reconstructed) is AppleContainerSandboxSessionState
+    assert reconstructed.image == "python:3.12-slim"
+    assert reconstructed.container_id == "agents-test-1"
+    assert reconstructed.cli == "container"

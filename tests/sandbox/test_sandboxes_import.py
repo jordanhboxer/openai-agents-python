@@ -82,3 +82,129 @@ def test_sandboxes_package_exports_unix_local_on_supported_platforms() -> None:
 
     assert "UnixLocalSandboxClient" in sandboxes.__all__
     assert sandboxes.UnixLocalSandboxClient.__name__ == "UnixLocalSandboxClient"
+
+
+def test_sandboxes_package_import_skips_apple_container_off_darwin(monkeypatch) -> None:
+    sandbox_package = importlib.import_module("agents.sandbox")
+    original_sandboxes_module = sys.modules.pop("agents.sandbox.sandboxes", None)
+    original_apple_module = sys.modules.pop("agents.sandbox.sandboxes.apple_container", None)
+    original_sandboxes_attr = getattr(sandbox_package, "sandboxes", None)
+    had_sandboxes_attr = hasattr(sandbox_package, "sandboxes")
+
+    if had_sandboxes_attr:
+        delattr(sandbox_package, "sandboxes")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    try:
+        sandboxes = importlib.import_module("agents.sandbox.sandboxes")
+
+        assert "AppleContainerSandboxClient" not in sandboxes.__all__
+        assert "AppleContainerSandboxClient" not in sandboxes.__dict__
+        assert "agents.sandbox.sandboxes.apple_container" not in sys.modules
+    finally:
+        _restore_module("agents.sandbox.sandboxes", original_sandboxes_module)
+        _restore_module("agents.sandbox.sandboxes.apple_container", original_apple_module)
+        _restore_attr(
+            sandbox_package,
+            "sandboxes",
+            original_sandboxes_attr,
+            had_sandboxes_attr,
+        )
+
+
+def test_apple_container_backend_import_raises_clear_error_off_darwin(monkeypatch) -> None:
+    parent = importlib.import_module("agents.sandbox.sandboxes")
+    original_apple_module = sys.modules.pop("agents.sandbox.sandboxes.apple_container", None)
+    original_apple_attr = getattr(parent, "apple_container", None)
+    had_apple_attr = hasattr(parent, "apple_container")
+
+    if had_apple_attr:
+        delattr(parent, "apple_container")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    try:
+        with pytest.raises(ImportError, match="only supported on macOS"):
+            importlib.import_module("agents.sandbox.sandboxes.apple_container")
+    finally:
+        _restore_module("agents.sandbox.sandboxes.apple_container", original_apple_module)
+        _restore_attr(
+            parent,
+            "apple_container",
+            original_apple_attr,
+            had_apple_attr,
+        )
+
+
+def test_apple_container_backend_import_raises_on_pre_macos_26(monkeypatch) -> None:
+    import platform
+
+    parent = importlib.import_module("agents.sandbox.sandboxes")
+    original_apple_module = sys.modules.pop("agents.sandbox.sandboxes.apple_container", None)
+    original_apple_attr = getattr(parent, "apple_container", None)
+    had_apple_attr = hasattr(parent, "apple_container")
+
+    if had_apple_attr:
+        delattr(parent, "apple_container")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("15.4.0", ("", "", ""), "arm64"))
+
+    try:
+        with pytest.raises(ImportError, match="requires macOS 26 or newer"):
+            importlib.import_module("agents.sandbox.sandboxes.apple_container")
+    finally:
+        _restore_module("agents.sandbox.sandboxes.apple_container", original_apple_module)
+        _restore_attr(
+            parent,
+            "apple_container",
+            original_apple_attr,
+            had_apple_attr,
+        )
+
+
+def test_apple_container_backend_import_tolerates_unknown_mac_ver(monkeypatch) -> None:
+    """If platform.mac_ver returns an empty string the gate should not block import."""
+
+    import platform
+
+    from agents.sandbox.session import BaseSandboxClientOptions, SandboxSessionState
+
+    parent = importlib.import_module("agents.sandbox.sandboxes")
+    original_apple_module = sys.modules.pop("agents.sandbox.sandboxes.apple_container", None)
+    original_apple_attr = getattr(parent, "apple_container", None)
+    had_apple_attr = hasattr(parent, "apple_container")
+    original_state_cls = SandboxSessionState._subclass_registry.get("apple_container")
+    original_options_cls = BaseSandboxClientOptions._subclass_registry.get("apple_container")
+
+    if had_apple_attr:
+        delattr(parent, "apple_container")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("", ("", "", ""), ""))
+
+    try:
+        module = importlib.import_module("agents.sandbox.sandboxes.apple_container")
+        assert module.__name__ == "agents.sandbox.sandboxes.apple_container"
+    finally:
+        _restore_module("agents.sandbox.sandboxes.apple_container", original_apple_module)
+        _restore_attr(
+            parent,
+            "apple_container",
+            original_apple_attr,
+            had_apple_attr,
+        )
+        # Importing the module again above replaced the registry entries with new
+        # class objects. Restore the originals so later tests comparing identity work.
+        if original_state_cls is not None:
+            SandboxSessionState._subclass_registry["apple_container"] = original_state_cls
+        if original_options_cls is not None:
+            BaseSandboxClientOptions._subclass_registry["apple_container"] = original_options_cls
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="Apple container sandbox is only available on macOS.",
+)
+def test_sandboxes_package_exports_apple_container_on_darwin() -> None:
+    sandboxes = importlib.import_module("agents.sandbox.sandboxes")
+
+    assert "AppleContainerSandboxClient" in sandboxes.__all__
+    assert sandboxes.AppleContainerSandboxClient.__name__ == "AppleContainerSandboxClient"

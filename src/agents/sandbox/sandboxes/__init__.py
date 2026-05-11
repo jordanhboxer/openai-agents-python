@@ -11,6 +11,7 @@ import sys
 from typing import TYPE_CHECKING
 
 _HAS_UNIX_LOCAL = sys.platform != "win32"
+_HAS_APPLE_CONTAINER = sys.platform == "darwin"
 
 if _HAS_UNIX_LOCAL:
     from .unix_local import (
@@ -25,6 +26,21 @@ elif TYPE_CHECKING:
         UnixLocalSandboxClientOptions,
         UnixLocalSandboxSession,
         UnixLocalSandboxSessionState,
+    )
+
+if _HAS_APPLE_CONTAINER:
+    from .apple_container import (
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+        AppleContainerSandboxSession,
+        AppleContainerSandboxSessionState,
+    )
+elif TYPE_CHECKING:
+    from .apple_container import (  # noqa: F401
+        AppleContainerSandboxClient,
+        AppleContainerSandboxClientOptions,
+        AppleContainerSandboxSession,
+        AppleContainerSandboxSessionState,
     )
 
 try:
@@ -49,6 +65,16 @@ if _HAS_UNIX_LOCAL:
             "UnixLocalSandboxClientOptions",
             "UnixLocalSandboxSession",
             "UnixLocalSandboxSessionState",
+        ]
+    )
+
+if _HAS_APPLE_CONTAINER:
+    __all__.extend(
+        [
+            "AppleContainerSandboxClient",
+            "AppleContainerSandboxClientOptions",
+            "AppleContainerSandboxSession",
+            "AppleContainerSandboxSessionState",
         ]
     )
 
