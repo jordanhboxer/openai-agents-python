@@ -23,12 +23,19 @@ if (
     )
 
 import asyncio
+import errno
 import io
 import json
+import logging
+import os
 import shlex
 import shutil
 import tarfile
+import time
 import uuid
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +58,16 @@ from ..errors import (
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState
 from ..session.base_sandbox_session import BaseSandboxSession
+from ..session.pty_types import (
+    PTY_PROCESSES_MAX,
+    PTY_PROCESSES_WARNING,
+    PtyExecUpdate,
+    allocate_pty_process_id,
+    clamp_pty_yield_time_ms,
+    process_id_to_prune_from_meta,
+    resolve_pty_write_yield_time_ms,
+    truncate_text_by_tokens,
+)
 from ..session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload
@@ -128,6 +145,39 @@ async def _run_container_cli(
         stderr=stderr or b"",
         exit_code=proc.returncode if proc.returncode is not None else 0,
     )
+
+
+_PTY_READ_CHUNK_BYTES = 16_384
+
+logger = logging.getLogger(__name__)
+
+
+def _close_fd_quietly(fd: int) -> None:
+    with suppress(OSError):
+        os.close(fd)
+
+
+@dataclass
+class _ApplePtyProcessEntry:
+    """Bookkeeping for one in-flight `pty_exec_start` invocation.
+
+    Mirrors `unix_local._UnixPtyProcessEntry`. The `command_argv` is retained
+    so `_terminate_pty_entry` can re-run `pkill -f` inside the container —
+    Apple's `container exec` detaches the in-container child from the host
+    process, so signaling the host CLI does not propagate.
+    """
+
+    process: asyncio.subprocess.Process
+    tty: bool
+    command_argv: tuple[str, ...]
+    primary_fd: int | None = None
+    last_used: float = field(default_factory=time.monotonic)
+    output_chunks: deque[bytes] = field(default_factory=deque)
+    output_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    output_notify: asyncio.Event = field(default_factory=asyncio.Event)
+    output_closed: asyncio.Event = field(default_factory=asyncio.Event)
+    pump_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+    wait_task: asyncio.Task[None] | None = None
 
 
 def _coerce_exec_user(user: str | User | None) -> str | None:
@@ -351,6 +401,9 @@ class AppleContainerSandboxSession(BaseSandboxSession):
     state: AppleContainerSandboxSessionState
     _resume_workspace_probe_pending: bool
     _workspace_root_ready: bool
+    _pty_lock: asyncio.Lock
+    _pty_processes: dict[int, _ApplePtyProcessEntry]
+    _reserved_pty_process_ids: set[int]
 
     def __init__(self, *, state: AppleContainerSandboxSessionState) -> None:
         self.state = state
@@ -359,6 +412,12 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         # calls run before the workspace root exists, so we omit `--workdir`
         # until `_after_start` flips this to True.
         self._workspace_root_ready = state.workspace_root_ready
+        self._pty_lock = asyncio.Lock()
+        self._pty_processes = {}
+        self._reserved_pty_process_ids = set()
+
+    def supports_pty(self) -> bool:
+        return True
 
     async def _run_host(self, *args: str, input: bytes | None = None) -> ExecResult:
         """Run ``container`` on the host, scoped to this session's configured binary."""
@@ -657,6 +716,334 @@ class AppleContainerSandboxSession(BaseSandboxSession):
                 )
             chunks.append(bytes(chunk))
         return b"".join(chunks)
+
+    # ------------------------------------------------------------------ PTY
+    #
+    # The PTY plumbing mirrors `unix_local.UnixLocalSandboxSession`: a host
+    # subprocess (`container exec [-t -i] <id> <cmd>`) is wired to either a
+    # PTY master/slave pair or plain stdout/stderr pipes; reader tasks drain
+    # output into a per-entry deque that `_collect_pty_output` chunks back to
+    # the caller. The differences from `unix_local`:
+    #
+    #   * the host process is `container exec`, not the user's command directly,
+    #   * we cannot `os.killpg(pid, SIGKILL)` to terminate the in-container
+    #     child — the CLI detaches it from the host process — so cleanup uses
+    #     `pkill -f` via another `container exec` invocation.
+
+    async def pty_exec_start(
+        self,
+        *command: str | Path,
+        timeout: float | None = None,
+        shell: bool | list[str] = True,
+        user: str | User | None = None,
+        tty: bool = False,
+        yield_time_s: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> PtyExecUpdate:
+        _ = timeout
+        sanitized_command = self._prepare_exec_command(*command, shell=shell, user=user)
+        cmd_strs = [str(c) for c in sanitized_command]
+
+        argv: list[str] = ["exec", "-i"]
+        if tty:
+            argv.append("-t")
+        if self._workspace_root_ready:
+            argv.extend(["--workdir", self.state.manifest.root])
+        argv.append(self.state.container_id)
+        argv.extend(cmd_strs)
+
+        if tty:
+            # Lazy-import termios/fcntl so import on Windows (where the gate
+            # already blocks this module) wouldn't accidentally fail. The
+            # entire backend is darwin-only at import time, so by the time we
+            # reach this branch those modules are guaranteed available.
+            import fcntl
+            import termios
+
+            primary_fd, secondary_fd = os.openpty()
+
+            def _preexec() -> None:
+                os.setsid()
+                fcntl.ioctl(secondary_fd, termios.TIOCSCTTY, 0)
+
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    self.state.cli,
+                    *argv,
+                    stdin=secondary_fd,
+                    stdout=secondary_fd,
+                    stderr=secondary_fd,
+                    preexec_fn=_preexec,
+                )
+            except Exception:
+                _close_fd_quietly(primary_fd)
+                _close_fd_quietly(secondary_fd)
+                raise
+            _close_fd_quietly(secondary_fd)
+            entry = _ApplePtyProcessEntry(
+                process=process,
+                tty=True,
+                command_argv=tuple(cmd_strs),
+                primary_fd=primary_fd,
+            )
+            entry.pump_tasks = [asyncio.create_task(self._pump_pty_primary_fd(entry))]
+        else:
+            process = await asyncio.create_subprocess_exec(
+                self.state.cli,
+                *argv,
+                stdin=None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            entry = _ApplePtyProcessEntry(
+                process=process,
+                tty=False,
+                command_argv=tuple(cmd_strs),
+            )
+            entry.pump_tasks = [
+                asyncio.create_task(self._pump_process_stream(entry, process.stdout)),
+                asyncio.create_task(self._pump_process_stream(entry, process.stderr)),
+            ]
+
+        entry.wait_task = asyncio.create_task(self._watch_process_exit(entry))
+
+        pruned_entry: _ApplePtyProcessEntry | None = None
+        async with self._pty_lock:
+            process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
+            self._reserved_pty_process_ids.add(process_id)
+            pruned_entry = self._prune_pty_processes_if_needed()
+            self._pty_processes[process_id] = entry
+            process_count = len(self._pty_processes)
+
+        if pruned_entry is not None:
+            await self._terminate_pty_entry(pruned_entry)
+
+        if process_count >= PTY_PROCESSES_WARNING:
+            logger.warning(
+                "PTY process count reached warning threshold: %s active sessions",
+                process_count,
+            )
+
+        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
+        output, original_token_count = await self._collect_pty_output(
+            entry=entry,
+            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
+            max_output_tokens=max_output_tokens,
+        )
+        return await self._finalize_pty_update(
+            process_id=process_id,
+            entry=entry,
+            output=output,
+            original_token_count=original_token_count,
+        )
+
+    async def pty_write_stdin(
+        self,
+        *,
+        session_id: int,
+        chars: str,
+        yield_time_s: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> PtyExecUpdate:
+        async with self._pty_lock:
+            entry = self._resolve_pty_session_entry(
+                pty_processes=self._pty_processes,
+                session_id=session_id,
+            )
+
+        if chars:
+            if not entry.tty or entry.primary_fd is None:
+                raise RuntimeError("stdin is not available for this process")
+            try:
+                os.write(entry.primary_fd, chars.encode("utf-8"))
+            except OSError as e:
+                # EIO/EBADF/EPIPE/ECONNRESET all mean "the child went away";
+                # surface a quiet collection cycle instead of bubbling up.
+                if e.errno not in {errno.EIO, errno.EBADF, errno.EPIPE, errno.ECONNRESET}:
+                    raise
+            await asyncio.sleep(0.1)
+
+        yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
+        output, original_token_count = await self._collect_pty_output(
+            entry=entry,
+            yield_time_ms=resolve_pty_write_yield_time_ms(
+                yield_time_ms=yield_time_ms, input_empty=chars == ""
+            ),
+            max_output_tokens=max_output_tokens,
+        )
+        entry.last_used = time.monotonic()
+        return await self._finalize_pty_update(
+            process_id=session_id,
+            entry=entry,
+            output=output,
+            original_token_count=original_token_count,
+        )
+
+    async def pty_terminate_all(self) -> None:
+        async with self._pty_lock:
+            entries = list(self._pty_processes.values())
+            self._pty_processes.clear()
+            self._reserved_pty_process_ids.clear()
+
+        for entry in entries:
+            await self._terminate_pty_entry(entry)
+
+    async def _pump_process_stream(
+        self,
+        entry: _ApplePtyProcessEntry,
+        stream: asyncio.StreamReader | None,
+    ) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(_PTY_READ_CHUNK_BYTES)
+            if chunk == b"":
+                break
+            async with entry.output_lock:
+                entry.output_chunks.append(chunk)
+            entry.output_notify.set()
+
+    async def _pump_pty_primary_fd(self, entry: _ApplePtyProcessEntry) -> None:
+        primary_fd = entry.primary_fd
+        if primary_fd is None:
+            return
+
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                chunk = await loop.run_in_executor(
+                    None, os.read, primary_fd, _PTY_READ_CHUNK_BYTES
+                )
+            except OSError as e:
+                if e.errno in {errno.EIO, errno.EBADF}:
+                    break
+                raise
+            if chunk == b"":
+                break
+            async with entry.output_lock:
+                entry.output_chunks.append(chunk)
+            entry.output_notify.set()
+
+    async def _watch_process_exit(self, entry: _ApplePtyProcessEntry) -> None:
+        await entry.process.wait()
+        if entry.pump_tasks:
+            await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
+        entry.output_closed.set()
+        entry.output_notify.set()
+
+    async def _collect_pty_output(
+        self,
+        *,
+        entry: _ApplePtyProcessEntry,
+        yield_time_ms: int,
+        max_output_tokens: int | None,
+    ) -> tuple[bytes, int | None]:
+        deadline = time.monotonic() + (yield_time_ms / 1000)
+        output = bytearray()
+
+        while True:
+            async with entry.output_lock:
+                while entry.output_chunks:
+                    output.extend(entry.output_chunks.popleft())
+
+            if time.monotonic() >= deadline:
+                break
+
+            if entry.output_closed.is_set():
+                async with entry.output_lock:
+                    while entry.output_chunks:
+                        output.extend(entry.output_chunks.popleft())
+                break
+
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                break
+
+            try:
+                await asyncio.wait_for(entry.output_notify.wait(), timeout=remaining_s)
+            except asyncio.TimeoutError:
+                break
+            entry.output_notify.clear()
+
+        text = output.decode("utf-8", errors="replace")
+        truncated_text, original_token_count = truncate_text_by_tokens(text, max_output_tokens)
+        return truncated_text.encode("utf-8", errors="replace"), original_token_count
+
+    async def _finalize_pty_update(
+        self,
+        *,
+        process_id: int,
+        entry: _ApplePtyProcessEntry,
+        output: bytes,
+        original_token_count: int | None,
+    ) -> PtyExecUpdate:
+        exit_code: int | None = entry.process.returncode
+        live_process_id: int | None = process_id
+
+        if exit_code is not None:
+            async with self._pty_lock:
+                removed = self._pty_processes.pop(process_id, None)
+                self._reserved_pty_process_ids.discard(process_id)
+            if removed is not None:
+                await self._terminate_pty_entry(removed)
+            live_process_id = None
+
+        return PtyExecUpdate(
+            process_id=live_process_id,
+            output=output,
+            exit_code=exit_code,
+            original_token_count=original_token_count,
+        )
+
+    def _prune_pty_processes_if_needed(self) -> _ApplePtyProcessEntry | None:
+        if len(self._pty_processes) < PTY_PROCESSES_MAX:
+            return None
+
+        meta = [
+            (process_id, entry.last_used, entry.process.returncode is not None)
+            for process_id, entry in self._pty_processes.items()
+        ]
+        process_id = process_id_to_prune_from_meta(meta)
+        if process_id is None:
+            return None
+
+        self._reserved_pty_process_ids.discard(process_id)
+        return self._pty_processes.pop(process_id, None)
+
+    async def _terminate_pty_entry(self, entry: _ApplePtyProcessEntry) -> None:
+        process = entry.process
+        primary_fd = entry.primary_fd
+        entry.primary_fd = None
+
+        # Apple's CLI detaches the in-container child from the host process,
+        # so killing the host CLI does not propagate. Issue a best-effort
+        # `pkill -f` against the original argv, then terminate the host CLI
+        # so its socket-pump shuts down.
+        if process.returncode is None:
+            await self._kill_in_container_command(list(entry.command_argv))
+            with suppress(ProcessLookupError):
+                process.kill()
+
+        for task in entry.pump_tasks:
+            task.cancel()
+        if entry.wait_task is not None:
+            entry.wait_task.cancel()
+
+        if entry.tty:
+            if primary_fd is not None:
+                # macOS sometimes blocks `os.close()` on the master fd while a
+                # reader thread is still inside `os.read()`. Close off-thread
+                # so cleanup stays non-blocking — same pattern as unix_local.
+                asyncio.create_task(asyncio.to_thread(_close_fd_quietly, primary_fd))
+            entry.output_closed.set()
+            entry.output_notify.set()
+            return
+
+        if primary_fd is not None:
+            _close_fd_quietly(primary_fd)
+        await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
+        if entry.wait_task is not None:
+            await asyncio.gather(entry.wait_task, return_exceptions=True)
 
 
 class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientOptions]):

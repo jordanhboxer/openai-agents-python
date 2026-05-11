@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, cast
@@ -1221,6 +1222,175 @@ async def test_client_create_omits_sys_admin_when_manifest_has_no_mounts(
 
     create_argv = calls[1]["args"]
     assert "--cap-add" not in create_argv
+
+
+class _FakePtyProcess:
+    """Stand-in for ``asyncio.subprocess.Process`` in PTY tests.
+
+    Stdout / stderr default to ``None`` so ``_pump_process_stream`` returns
+    immediately; ``wait()`` resolves to the configured returncode so
+    ``_watch_process_exit`` exits the pump-and-collect loop without blocking.
+    """
+
+    def __init__(self, *, returncode: int = 0, pid: int = 12345) -> None:
+        self.returncode = returncode
+        self.pid = pid
+        self.stdout: Any = None
+        self.stderr: Any = None
+        self.killed = False
+
+    async def wait(self) -> int:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _patch_pty_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, Any]], _FakePtyProcess]:
+    apple_container = _apple_container_any()
+    fake = _FakePtyProcess()
+    captured: list[dict[str, Any]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakePtyProcess:
+        captured.append({"args": tuple(args), "kwargs": kwargs})
+        return fake
+
+    monkeypatch.setattr(apple_container.asyncio, "create_subprocess_exec", fake_exec)
+    return captured, fake
+
+
+def test_supports_pty_returns_true() -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    assert session.supports_pty() is True
+
+
+@pytest.mark.asyncio
+async def test_pty_exec_start_tty_false_uses_pipes(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    calls, _ = _patch_pty_subprocess(monkeypatch)
+    update = await session.pty_exec_start("echo", "hi", shell=False, tty=False)
+
+    argv = calls[0]["args"]
+    assert argv[:2] == ("container", "exec")
+    assert "-i" in argv
+    assert "-t" not in argv
+    assert "--workdir" in argv
+    workdir_idx = argv.index("--workdir")
+    assert argv[workdir_idx + 1] == session.state.manifest.root
+    assert argv[-3:] == ("agents-test-1", "echo", "hi")
+    # tty=False uses pipes for stdout/stderr.
+    kwargs = calls[0]["kwargs"]
+    import asyncio as _asyncio
+
+    assert kwargs["stdout"] is _asyncio.subprocess.PIPE
+    assert kwargs["stderr"] is _asyncio.subprocess.PIPE
+    # The fake process exits with returncode 0 immediately, so the entry
+    # is reaped and process_id flips to None on the returned update.
+    assert update.process_id is None
+    assert update.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_pty_exec_start_tty_true_passes_t_flag_and_opens_pty(monkeypatch) -> None:
+    apple_container = _apple_container_any()
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    session._workspace_root_ready = True
+
+    # Use a real pipe so reads-from-primary return EOF cleanly; the pump
+    # task hits EBADF / b"" and exits without hanging the test.
+    primary_fd, secondary_fd = os.pipe()
+    monkeypatch.setattr(apple_container.os, "openpty", lambda: (primary_fd, secondary_fd))
+    calls, _ = _patch_pty_subprocess(monkeypatch)
+    # The session code closes secondary_fd after spawn; mocking
+    # `os.read(primary_fd, ...)` to return b"" lets the pump loop exit
+    # without a real subprocess writing to the secondary side.
+    monkeypatch.setattr(apple_container.os, "read", lambda fd, size: b"")
+
+    await session.pty_exec_start("echo", "hi", shell=False, tty=True)
+
+    argv = calls[0]["args"]
+    assert "-t" in argv
+    kwargs = calls[0]["kwargs"]
+    # tty=True uses the PTY slave as stdin/stdout/stderr.
+    assert kwargs["stdin"] == secondary_fd
+    assert kwargs["stdout"] == secondary_fd
+    assert kwargs["stderr"] == secondary_fd
+    # And `preexec_fn` is supplied so the child claims the controlling TTY.
+    assert callable(kwargs["preexec_fn"])
+
+
+@pytest.mark.asyncio
+async def test_pty_write_stdin_raises_when_entry_is_not_tty(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+
+    _patch_pty_subprocess(monkeypatch)
+    update = await session.pty_exec_start("sh", "-c", "true", shell=False, tty=False)
+    # tty=False path returns process_id=None after immediate exit; pre-stage an
+    # entry directly so we can verify the stdin guard.
+    from agents.sandbox.sandboxes.apple_container import _ApplePtyProcessEntry
+
+    fake_entry = _ApplePtyProcessEntry(
+        process=_FakePtyProcess(returncode=None),  # type: ignore[arg-type]
+        tty=False,
+        command_argv=("sh", "-c", "true"),
+    )
+    session._pty_processes[42] = fake_entry
+    session._reserved_pty_process_ids.add(42)
+
+    with pytest.raises(RuntimeError, match="stdin is not available"):
+        await session.pty_write_stdin(session_id=42, chars="hello")
+
+    assert update is not None  # silence unused-variable lint
+
+
+@pytest.mark.asyncio
+async def test_pty_terminate_all_on_empty_state_is_noop() -> None:
+    from agents.sandbox.sandboxes.apple_container import AppleContainerSandboxSession
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+    # Should not raise.
+    await session.pty_terminate_all()
+
+
+@pytest.mark.asyncio
+async def test_terminate_pty_entry_runs_pkill_against_in_container_argv(monkeypatch) -> None:
+    from agents.sandbox.sandboxes.apple_container import (
+        AppleContainerSandboxSession,
+        _ApplePtyProcessEntry,
+    )
+
+    session = AppleContainerSandboxSession(state=_make_session_state())
+
+    pkill_calls: list[list[str]] = []
+
+    async def fake_kill(cmd_strs: list[str]) -> None:
+        pkill_calls.append(cmd_strs)
+
+    monkeypatch.setattr(session, "_kill_in_container_command", fake_kill)
+
+    fake = _FakePtyProcess(returncode=None)  # still "running"
+    entry = _ApplePtyProcessEntry(
+        process=fake,  # type: ignore[arg-type]
+        tty=False,
+        command_argv=("sleep", "100"),
+    )
+
+    await session._terminate_pty_entry(entry)
+
+    assert pkill_calls == [["sleep", "100"]]
+    assert fake.killed is True
 
 
 @pytest.mark.asyncio
