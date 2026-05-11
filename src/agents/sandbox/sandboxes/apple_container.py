@@ -22,6 +22,7 @@ if (
         "See https://github.com/apple/container for install instructions."
     )
 
+import asyncio
 import io
 import shutil
 from pathlib import Path
@@ -47,6 +48,10 @@ class AppleContainerCliNotFoundError(RuntimeError):
     """Raised when Apple's ``container`` CLI is not available on PATH at runtime."""
 
 
+class AppleContainerSystemNotRunningError(RuntimeError):
+    """Raised when Apple's ``container`` helper service is not running."""
+
+
 def _resolve_apple_container_cli(cli: str = "container") -> str:
     """Return the absolute path to *cli*, raising a clear error if it is missing."""
 
@@ -56,6 +61,52 @@ def _resolve_apple_container_cli(cli: str = "container") -> str:
             f"`{cli}` executable not found on PATH. {_apple_container_install_hint()}"
         )
     return resolved
+
+
+async def _run_container_cli(
+    cli: str,
+    *args: str,
+    input: bytes | None = None,
+) -> ExecResult:
+    """Invoke Apple's ``container`` CLI and capture its output.
+
+    Returns an :class:`ExecResult`; non-zero exit codes are surfaced via ``ok()``
+    rather than raised so callers can branch on the specific failure mode (for
+    example treating ``stop`` on an already-stopped container as benign).
+    """
+
+    proc = await asyncio.create_subprocess_exec(
+        cli,
+        *args,
+        stdin=asyncio.subprocess.PIPE if input is not None else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate(input)
+    return ExecResult(
+        stdout=stdout or b"",
+        stderr=stderr or b"",
+        exit_code=proc.returncode if proc.returncode is not None else 0,
+    )
+
+
+async def _assert_container_system_running(cli: str = "container") -> None:
+    """Ensure the ``container`` helper service is ready before invoking it.
+
+    Verifies the CLI is on PATH, then runs ``<cli> system status``. Raises
+    :class:`AppleContainerSystemNotRunningError` with the start instruction if
+    the helper service is not up.
+    """
+
+    resolved = _resolve_apple_container_cli(cli)
+    result = await _run_container_cli(resolved, "system", "status")
+    if not result.ok():
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        suffix = f" Detail: {detail}" if detail else ""
+        raise AppleContainerSystemNotRunningError(
+            f"`{cli} system status` reported the helper service is not running. "
+            f"Run `{cli} system start` once before creating sandbox sessions.{suffix}"
+        )
 
 
 class AppleContainerSandboxSessionState(SandboxSessionState):
@@ -121,6 +172,11 @@ class AppleContainerSandboxSession(BaseSandboxSession):
     def __init__(self, *, state: AppleContainerSandboxSessionState) -> None:
         self.state = state
 
+    async def _run_host(self, *args: str, input: bytes | None = None) -> ExecResult:
+        """Run ``container`` on the host, scoped to this session's configured binary."""
+
+        return await _run_container_cli(self.state.cli, *args, input=input)
+
     async def _exec_internal(
         self,
         *command: str | Path,
@@ -163,8 +219,9 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
         manifest: Manifest | None = None,
         options: AppleContainerSandboxClientOptions,
     ) -> SandboxSession:
-        # Surface install issues before later commits invoke the CLI for real.
-        _resolve_apple_container_cli(options.cli)
+        # Surface install and service-startup issues before later commits provision
+        # containers for real, so users get the actionable error early.
+        await _assert_container_system_running(options.cli)
         raise NotImplementedError(_NOT_IMPLEMENTED_MESSAGE)
 
     async def delete(self, session: SandboxSession) -> SandboxSession:
